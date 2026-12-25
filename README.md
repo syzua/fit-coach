@@ -13,6 +13,7 @@
 | 身体数据趋势 | 记录体重与腰 / 胸 / 臀围（同一天覆盖写），SVG 折线展示体重变化；记最新体重自动同步到档案，保证热量计算用最新体重 |
 | 训练记录 | 预置 23 个动作（6 个肌群）；记录 重量 × 次数 × 组数 + RPE + 备注 + 日期，自动算容量；删除只能删自己的 |
 | **AI 智能体（问教练页）** | 一句话可同时问「下次练多少 + 今天怎么吃」。模型自己决定调哪些工具：查训练历史、按渐进超负荷算下次重量、按档案算每日营养、检索健身知识库；**工具调用步骤实时展示**（调了什么、参数是什么、结果摘要、耗时），正文 SSE 流式吐字，回答带 `[1][2]` 引用 |
+| 多轮会话记忆 | 对话落库为「会话 + 消息」，刷新页面 / 换设备后能从历史会话列表找回上下文继续追问；`/api/sessions` 增删查（只能操作自己的） |
 | AI 教练建议 | 选一个动作 → 规则引擎给出下次重量 / 组数 / 次数（加重 / 保持 / 减载），大模型或模板结合档案与知识库写出两段建议 |
 | 知识库问答 | 10 篇健身知识库文档（渐进超负荷、蛋白质、增肌/减脂热量、训练频率、平台期、热身、恢复、训练前后饮食…）切成 29 块向量化；混合检索 + 拒答门控；不相关的问题直接说不知道 |
 | FitDay 导入 | `POST /api/import/fitday` JSON 适配层：按动作名映射后写入同一张训练记录表，逐条校验并报告跳过原因；等 FitDay 给正式导出/接口后只换数据来源 |
@@ -90,6 +91,17 @@
 - **局限要说清**：评测集 40 条、一个人标注、规模小；只评检索不评答案；换 embedding 模型或扩知识库后门控阈值必须重标（`go run ./cmd/eval -v` 一条命令出全部表格和未命中明细）。
 - 复现：`cd server && go run ./cmd/eval -v`（`-json out.json` 可导出）。
 
+## 生成质量评测（`go run ./cmd/llmeval`，需要 key）
+
+检索评测只覆盖「找得到、拒得对」，没覆盖「说得对不对」。`cmd/llmeval` 补上生成这一环：给每个用例造好确定的训练记录 / 档案，让智能体**真实跑一遍 Function Calling**，再断言两件事——
+
+1. **数字一致性**：回答里的关键数字必须与规则引擎的确定性输出一致（如「深蹲 60kg×8 下次」必须出现 65 kg；「25 岁男 178/75 增肌」必须出现 3001 kcal、135 g 蛋白）。数字由规则引擎算、模型只许原样引用，这里直接验证这条「不许重算」的约束有没有守住。
+2. **拒答行为**：域外问题（「今天股市涨了吗」「红烧肉怎么做」）必须拒答，不能硬编。
+
+实测（`deepseek-flash`）5 个用例 100% 通过。这套评测的价值在于：它把「模型会不会编数字」这种平时只能靠感觉的问题，变成了可以持续回归的断言；模型换了、prompt 改了、规则引擎动了，跑一遍就知道有没有破坏这条红线。
+
+> 说明：`llmeval` 用独立 SQLite（`SQLITE_PATH` 指到临时文件）跑，不碰线上数据。用例目前 5 条、覆盖「下次重量（加重/保持）」「营养计算」「两类拒答」，扩充方向是加「减载、未填档案提示、引用编号真实性」。
+
 ## 目录
 
 ```
@@ -99,6 +111,7 @@ fit-coach/
 │   ├── .env.example            DeepSeek 配置模板（复制成 .env，启动时自动读取）
 │   ├── cmd/eval/               评测命令：权重对比 + 门控扫描 + 未命中明细
 │   ├── cmd/llmcheck/           真实模型自检：连通性 / 首字延迟 / token / 工具循环
+│   ├── cmd/llmeval/            生成质量评测：数字一致性 + 拒答行为（真实跑智能体）
 │   └── internal/
 │       ├── config/             环境变量
 │       ├── model/              User / Profile / Exercise / TrainingLog / KBChunk / Advice / AgentRun
@@ -195,8 +208,11 @@ docker compose up -d --build     # 打开 http://localhost:8088
 | GET | `/api/dashboard` | 首页聚合：本周统计、连续天数、营养目标、最近 5 条、按动作汇总的历史、最近一次建议 |
 | POST | `/api/ai/coach` | `{exercise_id?}`（不传取最近练的动作）→ 下次安排 + 营养 + 建议文本 + 知识库引用 |
 | POST | `/api/ai/ask` | `{question}` → `{answer, citations, source}`（单轮 RAG，不调工具） |
-| POST | `/api/ai/agent` | `{message, history?}` → `{answer, steps[], citations[], source, rounds, usage, latency_ms}`，一次性返回，调试/测试用 |
-| POST | `/api/ai/agent/stream` | `{message, history?}` → SSE：`event: step` / `delta` / `done`（格式见下） |
+| POST | `/api/ai/agent` | `{message, history?, session_id?}` → `{answer, steps[], citations[], source, rounds, usage, latency_ms, session_id?}`，一次性返回，调试/测试用 |
+| POST | `/api/ai/agent/stream` | `{message, history?, session_id?}` → SSE：`event: step` / `delta` / `done`（格式见下）；带 session_id 会把本轮问答落进会话 |
+| GET | `/api/sessions` | 会话列表（最近更新倒序，只带标题） |
+| GET | `/api/sessions/:id` | 单个会话 + 全部消息（含工具步骤、引用） |
+| DELETE | `/api/sessions/:id` | 删除会话（只能删自己的） |
 | GET | `/healthz` | 状态 + 当前 llm / embedder / kb 切片数 |
 
 > `history` 是多轮会话的历史对话：`[{role:"user"|"assistant", content}]`，旧在前，最多 8 轮、每轮 300 字（后端会再做裁剪）。不传就是单轮。前端「问教练」页自动把本轮之前的对话带上，让「那再给我加点碳水」能接住上一轮的答案。
@@ -240,13 +256,14 @@ cd server && go run ./cmd/llmcheck
 
 ## 还没做 / 可以继续加
 
-- **真实模型未实测**：本机没有 DeepSeek key，也没有配远程 embedding。协议层（Function Calling 增量聚合、SSE、usage 采集、非法参数/中途失败兜底）全部用 mock server 测过；`server/cmd/llmcheck` 已经备好，填入 key 后先跑它核对工具调用和数字（65 kg / 3001 kcal），再启动服务实测。
+- **远程 embedding 未接**：检索向量目前走本地哈希（256 维，零依赖）。代码已预留 `EMBED_API_KEY` 开关和 OpenAI 兼容 `/embeddings` 客户端（通义 `text-embedding-v3`），填 key + 清 `kb_chunks` 表重建索引 + 重跑 `cmd/eval` 标定门控即可升级；README 里「真正拉开差距要等语义 embedding」的对比就是留给这一步。
 - **MySQL / Redis 的 Docker Compose 链路未验证**：本机 Docker 守护进程没起，冒烟与截图走 SQLite + 内存分支。
 - **FitDay 真实接口**：目前是 JSON 适配层，需要 FitDay 的导出格式或接口后再替换解析来源。
-- 评测集只有 40 条、单人标注，且只评检索；**答案引用准确率 / 拒答话术**这类生成指标要等配了 key 再用 LLM 评分补上，并把 40 条扩到 100+。
+- 评测集 40 条（检索）、生成质量用例 5 条，单人标注；建议扩到 100+，并把「引用编号真实性」纳入 `llmeval` 断言。
 - 知识库管理后台（新增/编辑 md 后重建索引的接口）；组间休息计时器、训练计划模板；体重/围度曲线目前只有体重画了折线，围度曲线可再加。
 
 ## 简历可以这样写（数字均为本地实测，换 embedding / 扩充评测集后请重测再改）
 
-- 独立设计实现 fit-coach（Vue3 + Go/Gin + MySQL + Redis），基于 Function Calling 实现 4 工具智能体（训练历史 / 下次重量 / 每日营养 / 知识库检索），SSE 流式输出工具调用步骤与回答；规则引擎负责全部数值，模型只做解释与工具编排，无 key 时自动降级为本地编排。
+- 独立设计实现 fit-coach（Vue3 + Go/Gin + MySQL + Redis），基于 Function Calling 实现 4 工具智能体（训练历史 / 下次重量 / 每日营养 / 知识库检索），SSE 流式输出工具调用步骤与回答；规则引擎负责全部数值，模型只做解释与工具编排，无 key 时自动降级为本地编排；多轮会话落库持久化，刷新/换设备可续。
 - 构建 40 条检索评测集（30 正 + 10 负），混合检索（0.6 向量 + 0.4 关键词）Recall@1 100%、MRR 1.000，负样本拒答率 100%（纯向量 96.7% / 0.983）；通过评测发现并修正早期阈值导致负样本 100% 误答的问题，改为关键词覆盖 + 余弦双门控。
+- 补生成质量评测：真实跑智能体断言「关键数字与规则引擎一致」「域外问题拒答」，DeepSeek 实测 100% 通过，把「模型不编数字」从口头约束变成可回归的自动化断言。

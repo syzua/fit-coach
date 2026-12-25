@@ -1,6 +1,6 @@
 <script setup>
-import { nextTick, reactive, ref } from 'vue'
-import { streamAgent } from '../api'
+import { nextTick, onMounted, reactive, ref } from 'vue'
+import { streamAgent, listSessions, getSession, deleteSession } from '../api'
 import { clip, sourceText, toolLabel } from '../util'
 
 const suggestions = [
@@ -12,6 +12,8 @@ const suggestions = [
   '训练后多久吃东西比较好？',
 ]
 const messages = ref([])
+const sessions = ref([])
+const sessionId = ref(null) // 当前会话 id，null 表示还没创建
 const input = ref('')
 const loading = ref(false)
 const toast = ref('')
@@ -26,6 +28,58 @@ function say(msg) {
 async function scrollBottom() {
   await nextTick()
   window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' })
+}
+
+async function refreshSessions() {
+  try {
+    const data = await listSessions()
+    sessions.value = data.sessions || []
+  } catch {
+    /* 列表加载失败不打断聊天 */
+  }
+}
+
+function newSession() {
+  sessionId.value = null
+  messages.value = []
+}
+
+async function openSession(id) {
+  if (loading.value) return
+  try {
+    const data = await getSession(id)
+    sessionId.value = id
+    messages.value = (data.messages || []).map((m) => {
+      if (m.role === 'assistant') {
+        return {
+          role: 'ai',
+          text: m.content,
+          steps: m.steps || [],
+          citations: m.citations || [],
+          source: '',
+          latency: 0,
+          rounds: 0,
+          tokens: 0,
+          streaming: false,
+        }
+      }
+      return { role: 'user', text: m.content }
+    })
+    scrollBottom()
+  } catch (e) {
+    say(e.message)
+  }
+}
+
+async function removeSession(id) {
+  if (!confirm('删除这个会话？')) return
+  try {
+    await deleteSession(id)
+    if (sessionId.value === id) newSession()
+    refreshSessions()
+  } catch (e) {
+    say(e.message)
+  }
 }
 
 async function ask(preset) {
@@ -58,28 +112,38 @@ async function ask(preset) {
       .filter((m) => m.role === 'user' || m.role === 'ai')
       .slice(-6)
       .map((m) => ({ role: m.role === 'ai' ? 'assistant' : 'user', content: m.text }))
-    await streamAgent(q, history, {
-      onDelta: (t) => {
-        ai.text += t
-        scrollBottom()
+    await streamAgent(
+      q,
+      history,
+      {
+        onDelta: (t) => {
+          ai.text += t
+          scrollBottom()
+        },
+        onStep: (s) => {
+          // 模型在调工具前可能先吐了一小段过渡话，工具卡片出现时清掉，只保留最终回答
+          if (!ai.steps.length) ai.text = ''
+          ai.steps.push(s)
+          scrollBottom()
+        },
+        onDone: (d) => {
+          if (d.answer) ai.text = d.answer
+          if (Array.isArray(d.steps)) ai.steps = d.steps
+          if (Array.isArray(d.citations)) ai.citations = d.citations
+          ai.source = d.source || ''
+          ai.latency = d.latency_ms || 0
+          ai.rounds = d.rounds || 0
+          ai.tokens = (d.usage && d.usage.total_tokens) || 0
+          ai.streaming = false
+          // 后端返回 session_id（新建或续接）就记下，之后刷新/追问都能持久化
+          if (d.session_id) {
+            sessionId.value = d.session_id
+            refreshSessions()
+          }
+        },
       },
-      onStep: (s) => {
-        // 模型在调工具前可能先吐了一小段过渡话，工具卡片出现时清掉，只保留最终回答
-        if (!ai.steps.length) ai.text = ''
-        ai.steps.push(s)
-        scrollBottom()
-      },
-      onDone: (d) => {
-        if (d.answer) ai.text = d.answer
-        if (Array.isArray(d.steps)) ai.steps = d.steps
-        if (Array.isArray(d.citations)) ai.citations = d.citations
-        ai.source = d.source || ''
-        ai.latency = d.latency_ms || 0
-        ai.rounds = d.rounds || 0
-        ai.tokens = (d.usage && d.usage.total_tokens) || 0
-        ai.streaming = false
-      },
-    })
+      sessionId.value
+    )
   } catch (e) {
     ai.streaming = false
     if (!ai.text) {
@@ -93,6 +157,8 @@ async function ask(preset) {
     scrollBottom()
   }
 }
+
+onMounted(refreshSessions)
 </script>
 
 <template>
@@ -100,6 +166,20 @@ async function ask(preset) {
     <div class="topbar">
       <h1>问教练</h1>
       <span class="muted tiny">AI 智能体 · 工具调用 + 知识库</span>
+    </div>
+
+    <div v-if="sessions.length" class="sessions">
+      <button class="session-item" :class="{ active: sessionId === null }" @click="newSession">＋ 新对话</button>
+      <button
+        v-for="s in sessions"
+        :key="s.id"
+        class="session-item"
+        :class="{ active: sessionId === s.id }"
+        @click="openSession(s.id)"
+      >
+        <span class="session-title">{{ s.title || '未命名会话' }}</span>
+        <span class="session-del" @click.stop="removeSession(s.id)">×</span>
+      </button>
     </div>
 
     <template v-if="!messages.length">

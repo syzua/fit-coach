@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"gorm.io/gorm"
+
 	"fitcoach/internal/coach"
 	"fitcoach/internal/model"
 )
@@ -20,6 +22,12 @@ type fitTools struct {
 
 func (a *App) newTools(uid uint) *fitTools {
 	return &fitTools{a: a, uid: uid}
+}
+
+// NewToolsForEval 供评测/测试命令按用户 id 构造工具集（不经过 HTTP 中间件）。
+// 需要 db（读训练记录/档案）与 rag（知识库检索）。
+func NewToolsForEval(db *gorm.DB, rag *coach.Retriever, uid uint) coach.Toolbox {
+	return &fitTools{a: &App{db: db, rag: rag}, uid: uid}
 }
 
 func (t *fitTools) Specs() []coach.ToolSpec {

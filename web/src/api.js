@@ -42,14 +42,17 @@ export async function api(path, { method = 'GET', body } = {}) {
 // streamAgent 调智能体的 SSE 接口（POST + fetch 流式读取）。
 // 后端事件：step（一次工具调用）→ delta（正文增量，多次）→ done（完整结果），运行期异常走 error。
 // history 是之前的对话 [{role:'user'|'assistant', content}]，旧在前，可省略（单轮）。
-export async function streamAgent(message, history, { onDelta, onStep, onDone } = {}) {
+// sessionId 传了就走「跨刷新持久化会话」，后端会把这轮问答落进该会话，done 里返回 session_id。
+export async function streamAgent(message, history, { onDelta, onStep, onDone } = {}, sessionId) {
+  const body = { message, history: history && history.length ? history : undefined }
+  if (sessionId) body.session_id = sessionId
   const res = await fetch('/api/ai/agent/stream', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...(token ? { Authorization: 'Bearer ' + token } : {}),
     },
-    body: JSON.stringify({ message, history: history && history.length ? history : undefined }),
+    body: JSON.stringify(body),
   })
   if (!res.ok) {
     let msg = '网络开小差了，稍后再试'
@@ -108,4 +111,18 @@ export async function streamAgent(message, history, { onDelta, onStep, onDone } 
     }
   }
   if (!finished) throw new Error('连接中断了，再问一次试试')
+}
+
+// ---- 会话持久化 ----
+
+export function listSessions() {
+  return api('/sessions')
+}
+
+export function getSession(id) {
+  return api('/sessions/' + id)
+}
+
+export function deleteSession(id) {
+  return api('/sessions/' + id, { method: 'DELETE' })
 }

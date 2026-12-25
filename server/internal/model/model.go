@@ -75,6 +75,26 @@ type Advice struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// Session 一次多轮教练会话：前端刷新后靠它找回上下文，让追问能跨页面/跨设备接续。
+type Session struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	UserID    uint      `gorm:"index;not null" json:"user_id"`
+	Title     string    `gorm:"size:64" json:"title"` // 用第一条消息前若干字作标题
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// SessionMessage 会话里的一条消息：user 提问 / assistant 回答，以及这轮调用的工具与引用（JSON 文本）。
+type SessionMessage struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	SessionID uint      `gorm:"index;not null" json:"session_id"`
+	Role      string    `gorm:"size:16;not null" json:"role"` // user | assistant
+	Content   string    `gorm:"type:text;not null" json:"content"`
+	Steps     string    `gorm:"type:text" json:"steps"`     // JSON 数组（工具调用留痕）
+	Citations string    `gorm:"type:text" json:"citations"` // JSON 数组（知识库引用）
+	CreatedAt time.Time `json:"created_at"`
+}
+
 // AgentRun 每次智能体对话的留痕：问题、答案、调用过的工具、耗时，用来回放和评估。
 type AgentRun struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`

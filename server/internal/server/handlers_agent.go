@@ -18,27 +18,28 @@ import (
 
 const maxAgentMessageRunes = 300
 
-// readAgentRequest 读取消息与可选的历史对话（多轮会话）。
+// readAgentRequest 读取消息、可选的历史对话（多轮会话）与可选的会话 id（跨刷新持久化）。
 // history 形如 [{role:"user",content:"..."},{role:"assistant",content:"..."}]，旧在前；最多 8 轮，每轮 300 字。
-func readAgentRequest(c *gin.Context) (string, []coach.Turn, bool) {
+func readAgentRequest(c *gin.Context) (string, []coach.Turn, any, bool) {
 	var req struct {
-		Message string        `json:"message"`
-		History []coach.Turn  `json:"history"`
+		Message   string       `json:"message"`
+		History   []coach.Turn `json:"history"`
+		SessionID any          `json:"session_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
 		fail(c, http.StatusBadRequest, "参数格式不对")
-		return "", nil, false
+		return "", nil, nil, false
 	}
 	msg := strings.TrimSpace(req.Message)
 	if n := utf8.RuneCountInString(msg); n < 2 || n > maxAgentMessageRunes {
 		fail(c, http.StatusBadRequest, fmt.Sprintf("问题长度 2-%d 个字", maxAgentMessageRunes))
-		return "", nil, false
+		return "", nil, nil, false
 	}
 	if len(req.History) > 8 {
 		fail(c, http.StatusBadRequest, "历史对话最多 8 轮")
-		return "", nil, false
+		return "", nil, nil, false
 	}
-	return msg, req.History, true
+	return msg, req.History, req.SessionID, true
 }
 
 // agentPlan 非流式入口：一次返回完整结果（步骤、引用、答案），方便调试与自动化测试。
@@ -47,7 +48,11 @@ func (a *App) agentPlan(c *gin.Context) {
 	if !okv {
 		return
 	}
-	msg, history, okv := readAgentRequest(c)
+	msg, history, sessionID, okv := readAgentRequest(c)
+	if !okv {
+		return
+	}
+	sess, _, okv := a.resolveSession(c, u.ID, sessionID)
 	if !okv {
 		return
 	}
@@ -56,7 +61,13 @@ func (a *App) agentPlan(c *gin.Context) {
 	res := ag.Run(c.Request.Context(), msg, history, nil)
 	elapsed := time.Since(start)
 	a.saveAgentRun(u.ID, msg, res, elapsed)
-	ok(c, gin.H{
+	// 会话持久化：无论新会话还是续接都写，返回的 sid 回给前端（下次追问 / 刷新后恢复用）
+	var sid *uint
+	if sess != nil {
+		sid = &sess.ID
+	}
+	persisted := a.persistSessionMessage(u.ID, sid, msg, res)
+	resp := gin.H{
 		"answer":     res.Answer,
 		"steps":      res.Steps,
 		"citations":  res.Citations,
@@ -64,7 +75,11 @@ func (a *App) agentPlan(c *gin.Context) {
 		"rounds":     res.Rounds,
 		"usage":      res.Usage,
 		"latency_ms": elapsed.Milliseconds(),
-	})
+	}
+	if persisted != 0 {
+		resp["session_id"] = persisted
+	}
+	ok(c, resp)
 }
 
 // agentStream 流式入口（SSE）：
@@ -78,7 +93,11 @@ func (a *App) agentStream(c *gin.Context) {
 	if !okv {
 		return
 	}
-	msg, history, okv := readAgentRequest(c)
+	msg, history, sessionID, okv := readAgentRequest(c)
+	if !okv {
+		return
+	}
+	sess, _, okv := a.resolveSession(c, u.ID, sessionID)
 	if !okv {
 		return
 	}
@@ -123,7 +142,12 @@ func (a *App) agentStream(c *gin.Context) {
 	})
 	elapsed := time.Since(start)
 	a.saveAgentRun(u.ID, msg, res, elapsed)
-	send("done", gin.H{
+	var sid *uint
+	if sess != nil {
+		sid = &sess.ID
+	}
+	persisted := a.persistSessionMessage(u.ID, sid, msg, res)
+	done := gin.H{
 		"answer":     res.Answer,
 		"steps":      res.Steps,
 		"citations":  res.Citations,
@@ -131,7 +155,11 @@ func (a *App) agentStream(c *gin.Context) {
 		"rounds":     res.Rounds,
 		"usage":      res.Usage,
 		"latency_ms": elapsed.Milliseconds(),
-	})
+	}
+	if persisted != 0 {
+		done["session_id"] = persisted
+	}
+	send("done", done)
 }
 
 // saveAgentRun 把这次对话落库（失败不影响响应）。

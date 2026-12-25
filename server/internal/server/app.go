@@ -59,6 +59,9 @@ func (a *App) Router() *gin.Engine {
 	priv.POST("/ai/ask", a.ask)
 	priv.POST("/ai/agent", a.agentPlan)
 	priv.POST("/ai/agent/stream", a.agentStream)
+	priv.GET("/sessions", a.listSessions)
+	priv.GET("/sessions/:id", a.getSession)
+	priv.DELETE("/sessions/:id", a.deleteSession)
 
 	// 配置了 WEB_DIR 就顺手托管前端构建产物：一个进程 + 一个端口即可对外服务。
 	webDir := a.cfg.WebDir
@@ -107,6 +110,8 @@ func atoi(s string) (uint, error) {
 func round1(v float64) float64 { return math.Round(v*10) / 10 }
 
 func (a *App) today() string { return time.Now().In(a.cfg.Loc).Format("2006-01-02") }
+
+func now() time.Time { return time.Now() }
 
 // todayTime 今天的 0 点（按配置时区），只用来做日期差计算。
 func (a *App) todayTime() time.Time {

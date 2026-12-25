@@ -35,7 +35,7 @@ func Open(cfg config.Config) (*gorm.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", cfg.DBDriver, err)
 	}
-	if err := db.AutoMigrate(&model.User{}, &model.Profile{}, &model.Exercise{}, &model.TrainingLog{}, &model.KBChunk{}, &model.Advice{}, &model.AgentRun{}, &model.BodyMetric{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Profile{}, &model.Exercise{}, &model.TrainingLog{}, &model.KBChunk{}, &model.Advice{}, &model.AgentRun{}, &model.BodyMetric{}, &model.Session{}, &model.SessionMessage{}); err != nil {
 		return nil, fmt.Errorf("automigrate: %w", err)
 	}
 	return db, nil
