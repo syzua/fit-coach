@@ -17,6 +17,12 @@
 
 **技术栈**：`Vue 3` · `Go (Gin)` · `GORM` · `MySQL/SQLite` · `Redis` · `DeepSeek/通义`（OpenAI 兼容）· `SSE` · `Function Calling` · `RAG`
 
+## 界面速览
+
+「问教练」页：一句话提问 → 智能体自主调工具（算下次重量 + 检索知识库）→ 流式回答带 `[1][2]` 引用。
+
+![问教练页](docs/coach.png)
+
 ## 功能
 
 | 模块 | 说明 |
