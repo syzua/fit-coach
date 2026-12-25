@@ -10,6 +10,7 @@
 | --- | --- |
 | 账号 | 昵称 + 密码注册登录，JWT（30 天），bcrypt 存密码 |
 | 身体档案 | 性别 / 年龄 / 身高 / 体重 / 目标（减脂·维持·增肌）/ 活动量；保存即用 Mifflin-St Jeor 算出 BMR、TDEE、每日热量与蛋白 / 碳水 / 脂肪目标 |
+| 身体数据趋势 | 记录体重与腰 / 胸 / 臀围（同一天覆盖写），SVG 折线展示体重变化；记最新体重自动同步到档案，保证热量计算用最新体重 |
 | 训练记录 | 预置 23 个动作（6 个肌群）；记录 重量 × 次数 × 组数 + RPE + 备注 + 日期，自动算容量；删除只能删自己的 |
 | **AI 智能体（问教练页）** | 一句话可同时问「下次练多少 + 今天怎么吃」。模型自己决定调哪些工具：查训练历史、按渐进超负荷算下次重量、按档案算每日营养、检索健身知识库；**工具调用步骤实时展示**（调了什么、参数是什么、结果摘要、耗时），正文 SSE 流式吐字，回答带 `[1][2]` 引用 |
 | AI 教练建议 | 选一个动作 → 规则引擎给出下次重量 / 组数 / 次数（加重 / 保持 / 减载），大模型或模板结合档案与知识库写出两段建议 |
@@ -108,7 +109,7 @@ fit-coach/
 │       └── server/             Gin 路由、JWT 中间件、各接口 handler
 │                               （agent_tools.go = 4 个工具；handlers_agent.go = 智能体接口 + SSE）
 ├── web/                        Vue 3 + Vite 移动端（登录 / 首页 / 训练 / 问教练 / 我的）
-├── scripts/smoke.mjs           接口冒烟：89 项断言（无需大模型 key）
+├── scripts/smoke.mjs           接口冒烟：104 项断言（无需大模型 key）
 ├── scripts/shot.mjs            演示数据 + 无头 Chrome 逐页截图（shots/）
 └── docker-compose.yml          mysql + redis + server + web(nginx)
 ```
@@ -188,12 +189,17 @@ docker compose up -d --build     # 打开 http://localhost:8088
 | POST | `/api/logs` | `{exercise_id, date?, weight_kg, reps, sets, rpe?, note?}`，日期默认今天；返回记录 + 连续天数 |
 | DELETE | `/api/logs/:id` | 只能删自己的 |
 | POST | `/api/import/fitday` | `{records:[{date, exercise, weight_kg, reps, sets, rpe?, note?}]}` |
+| GET | `/api/body` | 身体数据时间序列（日期升序），画趋势曲线用 |
+| POST | `/api/body` | `{date?, weight_kg, waist_cm?, chest_cm?, hip_cm?}`，同一天覆盖写；记最新体重会同步到档案 |
+| DELETE | `/api/body/:id` | 只能删自己的 |
 | GET | `/api/dashboard` | 首页聚合：本周统计、连续天数、营养目标、最近 5 条、按动作汇总的历史、最近一次建议 |
 | POST | `/api/ai/coach` | `{exercise_id?}`（不传取最近练的动作）→ 下次安排 + 营养 + 建议文本 + 知识库引用 |
 | POST | `/api/ai/ask` | `{question}` → `{answer, citations, source}`（单轮 RAG，不调工具） |
-| POST | `/api/ai/agent` | `{message}` → `{answer, steps[], citations[], source, rounds, usage, latency_ms}`，一次性返回，调试/测试用 |
-| POST | `/api/ai/agent/stream` | `{message}` → SSE：`event: step` / `delta` / `done`（格式见下） |
+| POST | `/api/ai/agent` | `{message, history?}` → `{answer, steps[], citations[], source, rounds, usage, latency_ms}`，一次性返回，调试/测试用 |
+| POST | `/api/ai/agent/stream` | `{message, history?}` → SSE：`event: step` / `delta` / `done`（格式见下） |
 | GET | `/healthz` | 状态 + 当前 llm / embedder / kb 切片数 |
+
+> `history` 是多轮会话的历史对话：`[{role:"user"|"assistant", content}]`，旧在前，最多 8 轮、每轮 300 字（后端会再做裁剪）。不传就是单轮。前端「问教练」页自动把本轮之前的对话带上，让「那再给我加点碳水」能接住上一轮的答案。
 
 **SSE 事件格式**（`POST /api/ai/agent/stream`，响应头 `Content-Type: text/event-stream`、`X-Accel-Buffering: no`）：
 
@@ -229,8 +235,8 @@ node scripts/shot.mjs shots
 cd server && go run ./cmd/llmcheck
 ```
 
-- 单测覆盖：本地向量相似度、知识库检索命中、渐进超负荷 7 种分支、营养公式男女两例、LLM 普通对话 mock、远程 embedding 分批 10 条；**ChatStream**（并行 tool_calls 增量聚合、正文增量、tools 放弃后的请求不再带 tools、非 2xx / 空流报错）；**Agent 循环**（工具结果以 `tool` 消息回填且 `tool_call_id` 对齐、同轮并行两工具、二次请求 messages 结构、非法参数不执行并回填错误、未知工具、首轮失败整体退化本地、中途失败用成功工具 + 引用兜底、无 key 本地编排按需调工具 / 拒答 / 未填档案提示）；**评测基线回归**（Recall@3 ≥ 0.90、负样本拒答 ≥ 0.90、混合 R@1 ≥ 纯向量）。
-- 冒烟覆盖：鉴权、档案校验与营养数字、动作库、记录校验、越权删除、dashboard 聚合、教练建议（深蹲 60 kg×8 → 65 kg×5×5）、RAG 拒答（含「红烧肉怎么做才好吃」边界样本）、FitDay 导入跳过规则；**智能体/SSE**（整句解析出「杠铃深蹲」→ 65 kg、三个工具都被调用、3001 kcal、纯知识问题只调检索、无关问题拒答、没档案的用户拿不到别人数字、工具失败带 `error`、SSE 事件顺序 step→delta→done、delta 拼接 === done.answer、`X-Accel-Buffering: no`、401/400 校验），共 89 项断言。
+- 单测覆盖：本地向量相似度、知识库检索命中、渐进超负荷 7 种分支、营养公式男女两例、LLM 普通对话 mock、远程 embedding 分批 10 条；**ChatStream**（并行 tool_calls 增量聚合、正文增量、tools 放弃后的请求不再带 tools、非 2xx / 空流报错）；**Agent 循环**（工具结果以 `tool` 消息回填且 `tool_call_id` 对齐、同轮并行两工具、二次请求 messages 结构、非法参数不执行并回填错误、未知工具、首轮失败整体退化本地、中途失败用成功工具 + 引用兜底、无 key 本地编排按需调工具 / 拒答 / 未填档案提示）；**多轮会话**（history 拼入 messages 且角色合法、system 角色被剔除、超长裁剪、超 6 轮取最近）；**评测基线回归**（Recall@3 ≥ 0.90、负样本拒答 ≥ 0.90、混合 R@1 ≥ 纯向量）。
+- 冒烟覆盖：鉴权、档案校验与营养数字、动作库、记录校验、越权删除、dashboard 聚合、教练建议（深蹲 60 kg×8 → 65 kg×5×5）、RAG 拒答（含「红烧肉怎么做才好吃」边界样本）、FitDay 导入跳过规则；**身体数据**（体重校验、同日覆盖、越权删除、记最新体重同步档案）；**智能体/SSE**（整句解析出「杠铃深蹲」→ 65 kg、三个工具都被调用、3001 kcal、纯知识问题只调检索、无关问题拒答、没档案的用户拿不到别人数字、工具失败带 `error`、多轮 history 追问与超 8 轮拒绝、SSE 事件顺序 step→delta→done、delta 拼接 === done.answer、`X-Accel-Buffering: no`、401/400 校验），共 104 项断言。
 
 ## 还没做 / 可以继续加
 
@@ -238,7 +244,7 @@ cd server && go run ./cmd/llmcheck
 - **MySQL / Redis 的 Docker Compose 链路未验证**：本机 Docker 守护进程没起，冒烟与截图走 SQLite + 内存分支。
 - **FitDay 真实接口**：目前是 JSON 适配层，需要 FitDay 的导出格式或接口后再替换解析来源。
 - 评测集只有 40 条、单人标注，且只评检索；**答案引用准确率 / 拒答话术**这类生成指标要等配了 key 再用 LLM 评分补上，并把 40 条扩到 100+。
-- 知识库管理后台（新增/编辑 md 后重建索引的接口）；组间休息计时器、训练计划模板、体重/围度曲线；多轮会话记忆（现在每次对话独立）。
+- 知识库管理后台（新增/编辑 md 后重建索引的接口）；组间休息计时器、训练计划模板；体重/围度曲线目前只有体重画了折线，围度曲线可再加。
 
 ## 简历可以这样写（数字均为本地实测，换 embedding / 扩充评测集后请重测再改）
 
