@@ -1,0 +1,8 @@
+server/bin/
+server/data/
+*.db
+*.db-journal
+web/node_modules/
+web/dist/
+.env
+shots/
